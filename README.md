@@ -226,3 +226,7 @@ Fork the repo, make your changes in a branch, then open a pull request back here
 added or fixed, what board you tested, what settings you used, and any hashrate/ping/stability changes you noticed.
 
 See `CONTRIBUTING.md` for the full checklist.
+
+### Host reliability checks
+
+Run `python -m unittest discover -s tests -v` on a regular PC to check the Python-side protocol and recovery behavior without hardware or a mining account. The tests cover waiting for a busy I2C slave, incomplete results, connection cleanup and automatic Raspberry Pi worker selection. Real I2C timing and the bridge MCU sketch still need a connected-board test.

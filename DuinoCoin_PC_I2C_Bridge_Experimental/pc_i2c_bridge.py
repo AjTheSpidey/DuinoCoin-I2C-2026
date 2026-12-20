@@ -1,6 +1,7 @@
 import json
 import socket
 import time
+import urllib.request
 from pathlib import Path
 
 import serial
@@ -24,33 +25,27 @@ DEFAULTS = {
 
 def load_config():
     cfg = DEFAULTS.copy()
-    path = Path("config.json")
+    path = Path(__file__).with_name("config.json")
     if path.exists():
         cfg.update(json.loads(path.read_text()))
     return cfg
 
 
 def socket_readline(sock):
-    data = b""
-    while True:
+    data = bytearray()
+    while len(data) < 4096:
         chunk = sock.recv(1)
-        if not chunk or chunk == b"\n":
-            break
-        data += chunk
-    return data.decode(errors="replace").strip()
+        if not chunk:
+            raise ConnectionError("Pool disconnected before a complete response")
+        if chunk == b"\n":
+            return data.decode(errors="replace").strip()
+        data.extend(chunk)
+    raise ValueError("Pool response exceeded the expected size")
 
 
 def get_pool():
-    with socket.create_connection(("server.duinocoin.com", 80), timeout=10) as sock:
-        sock.sendall(b"GET /getPool HTTP/1.0\r\nHost: server.duinocoin.com\r\n\r\n")
-        data = b""
-        while True:
-            chunk = sock.recv(1024)
-            if not chunk:
-                break
-            data += chunk
-    body = data.split(b"\r\n\r\n", 1)[-1]
-    pool = json.loads(body.decode())
+    with urllib.request.urlopen("https://server.duinocoin.com/getPool", timeout=10) as response:
+        pool = json.load(response)
     return pool["ip"], int(pool["port"])
 
 
@@ -94,10 +89,19 @@ class Bridge:
         while self.serial.in_waiting:
             print("[bridge]", self.serial.readline().decode(errors="replace").strip())
 
-    def command(self, text):
-        self.serial.write((text + "\n").encode())
-        self.serial.flush()
-        return self.serial.readline().decode(errors="replace").strip()
+    def command(self, text, timeout=None):
+        previous_timeout = self.serial.timeout
+        try:
+            if timeout is not None:
+                self.serial.timeout = timeout
+            self.serial.write((text + "\n").encode())
+            self.serial.flush()
+            response = self.serial.readline()
+            if not response.endswith(b"\n"):
+                raise TimeoutError("Bridge did not return a complete response")
+            return response.decode(errors="replace").strip()
+        finally:
+            self.serial.timeout = previous_timeout
 
     def scan(self):
         response = self.command("SCAN")
@@ -115,7 +119,7 @@ class Bridge:
         return response == "OK"
 
     def read_result(self, address, timeout_ms):
-        response = self.command(f"READ,{address},{timeout_ms}")
+        response = self.command(f"READ,{address},{timeout_ms}", timeout=timeout_ms / 1000 + 2)
         if response.startswith("DATA,"):
             return response[5:]
         if response not in ("", "TIMEOUT"):
@@ -133,7 +137,11 @@ def serve_slave(cfg, bridge, address):
         if not result:
             return
         nonce, elapsed, *rest = result.split(",")
-        hashrate = int(nonce) / (int(elapsed) / 1_000_000)
+        nonce = int(nonce)
+        elapsed = int(elapsed)
+        if nonce < 0 or elapsed <= 0:
+            raise ValueError("Invalid share result from I2C slave")
+        hashrate = nonce / (elapsed / 1_000_000)
         ducoid = rest[0] if rest else f"DUCOID-BRIDGE-{address:02X}"
         payload = (
             f"{nonce},{hashrate:.2f},{cfg['slave_miner_name']},"
@@ -143,6 +151,7 @@ def serve_slave(cfg, bridge, address):
         print(f"[{address}] {feedback} {hashrate:.2f} H/s")
     except Exception as exc:
         print(f"[{address}] {exc}")
+    finally:
         client.close()
 
 
@@ -150,18 +159,27 @@ def main():
     cfg = load_config()
     bridge = Bridge(cfg)
     slaves = []
-    last_scan = 0
-    while True:
-        interval = cfg["scan_active_seconds"] if slaves else cfg["scan_empty_seconds"]
-        if time.time() - last_scan > interval:
-            slaves = [
-                a for a in bridge.scan()
-                if cfg["first_i2c_address"] <= a <= cfg["last_i2c_address"]
-            ]
-            print("[scan]", slaves if slaves else "none")
-            last_scan = time.time()
-        for address in slaves:
-            serve_slave(cfg, bridge, address)
+    last_scan = None
+    try:
+        while True:
+            interval = cfg["scan_active_seconds"] if slaves else cfg["scan_empty_seconds"]
+            if last_scan is None or time.monotonic() - last_scan >= interval:
+                try:
+                    slaves = [
+                        a for a in bridge.scan()
+                        if cfg["first_i2c_address"] <= a <= cfg["last_i2c_address"]
+                    ]
+                    print("[scan]", slaves if slaves else "none")
+                except (OSError, ValueError) as exc:
+                    print(f"[scan] {exc}")
+                    slaves = []
+                last_scan = time.monotonic()
+            for address in slaves:
+                serve_slave(cfg, bridge, address)
+            if not slaves:
+                time.sleep(0.25)
+    finally:
+        bridge.serial.close()
 
 
 if __name__ == "__main__":

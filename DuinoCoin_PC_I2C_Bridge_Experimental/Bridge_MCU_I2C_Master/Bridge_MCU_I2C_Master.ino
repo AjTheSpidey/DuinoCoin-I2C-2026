@@ -67,11 +67,21 @@ void readI2CLine(byte address, unsigned long timeoutMs) {
     if (Wire.available()) {
       char c = Wire.read();
       if (c == '\n') {
+        if (line.length() == 0) {
+          delay(2); // Empty newline means the slave is still working.
+          continue;
+        }
         Serial.print("DATA,");
         Serial.println(line);
         return;
       }
+      if (line.length() >= 128) {
+        Serial.println("ERR,I2C_RESULT_TOO_LONG");
+        return;
+      }
       line += c;
+    } else {
+      delay(2);
     }
     yield();
   }

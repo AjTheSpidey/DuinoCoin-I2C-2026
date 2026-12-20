@@ -106,12 +106,12 @@ class I2CBus:
             raise RuntimeError("Install smbus2 first: python3 -m pip install smbus2")
         self.cfg = cfg
         self.bus = SMBus(cfg["i2c_bus"])
-        self.last_scan = 0
+        self.last_scan = None
         self.slaves = []
 
     def scan(self, force=False):
         interval = self.cfg["i2c_scan_seconds"] if self.slaves else self.cfg["i2c_empty_scan_seconds"]
-        if not force and time.monotonic() - self.last_scan < interval:
+        if not force and self.last_scan is not None and time.monotonic() - self.last_scan < interval:
             return self.slaves
 
         self.last_scan = time.monotonic()
@@ -143,9 +143,14 @@ class I2CBus:
             except OSError:
                 return ""
             if value == 10:
-                return data.decode("utf-8", errors="replace")
+                if data:
+                    return data.decode("utf-8", errors="replace")
+                time.sleep(0.002)
+                continue
+            if len(data) >= 128:
+                return ""
             data.append(value)
-        return data.decode("utf-8", errors="replace")
+        return ""
 
 
 def hash_job(last_hash, expected_hash, difficulty, yield_every):
@@ -158,7 +163,7 @@ def hash_job(last_hash, expected_hash, difficulty, yield_every):
             return nonce, nonce / elapsed
         if yield_every and nonce and nonce % yield_every == 0:
             time.sleep(0)
-    return 0, 0.0
+    return None, 0.0
 
 
 def local_miner(cfg, slave_state, worker_id=0):
@@ -174,6 +179,8 @@ def local_miner(cfg, slave_state, worker_id=0):
             else:
                 yield_every = cfg["hash_yield_shared"] if slave_state.any() else cfg["hash_yield_single"]
             nonce, hashrate = hash_job(last_hash, expected_hash, difficulty, yield_every)
+            if nonce is None:
+                raise ValueError("No matching nonce found for the pool job")
             payload = f"{nonce},{hashrate:.2f},Raspberry Pi I2C Master,{cfg['rig']} [M{worker_id}],DUCOIDRPI{worker_id}"
             print(f"[{label}] {payload} -> {client.submit(payload)}")
         except Exception as exc:
@@ -192,8 +199,12 @@ def serve_slave_once(cfg, bus, address):
             return
 
         nonce, micros, *rest = result.split(",")
-        elapsed = max(int(micros) * 0.000001, 0.000001)
-        hashrate = int(nonce) / elapsed
+        nonce = int(nonce)
+        micros = int(micros)
+        if nonce < 0 or micros <= 0:
+            raise ValueError("Invalid share result from I2C slave")
+        elapsed = micros * 0.000001
+        hashrate = nonce / elapsed
         ducoid = rest[0] if rest else f"DUCOIDI2C{address:02X}"
         payload = f"{nonce},{hashrate:.2f},AVR I2C,{cfg['rig']} [{address}],{ducoid}"
         print(f"[i2c {address}] {payload} -> {client.submit(payload)}")
@@ -212,10 +223,22 @@ def i2c_controller(cfg, slave_state):
             slaves = bus.scan()
             slave_state.set(slaves)
             for address in slaves:
-                serve_slave_once(cfg, bus, address)
+                try:
+                    serve_slave_once(cfg, bus, address)
+                except Exception as exc:
+                    print(f"[i2c {address}] recovering after: {exc}")
+                    time.sleep(0.1)
+            if not slaves:
+                time.sleep(0.25)
         except Exception as exc:
             print(f"[i2c] recovering after: {exc}")
             time.sleep(2)
+
+
+def local_worker_count(cfg):
+    default_workers = (os.cpu_count() or 1) if cfg.get("use_all_cores", True) else 1
+    requested = int(cfg.get("local_mining_processes", 0))
+    return requested if requested > 0 else default_workers
 
 
 def main():
@@ -223,9 +246,7 @@ def main():
     shared_slave_count = multiprocessing.Value("i", 0)
     slave_state = SlaveState(shared_slave_count)
     master_only = cfg.get("master_only", False)
-    use_all_cores = cfg.get("use_all_cores", True)
-    default_workers = os.cpu_count() if use_all_cores else 1
-    local_workers = max(1, int(cfg.get("local_mining_processes", default_workers or 1)))
+    local_workers = local_worker_count(cfg)
 
     workers = [
         multiprocessing.Process(target=local_miner, args=(cfg, slave_state, worker_id), daemon=True)
